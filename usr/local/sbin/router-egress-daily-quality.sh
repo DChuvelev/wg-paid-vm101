@@ -36,6 +36,7 @@ DOWNLOAD="${PROVIDER_DOWNLOAD_CMD:-/root/hmn/hmn-download-all-awg.sh}"
 TESTER="${PROVIDER_TEST_CMD:-/root/hmn/hmn-test-all-awg.sh}"
 RANKER="${PROVIDER_RANK_CMD:-/root/hmn/hmn-rank-awg.sh}"
 PROVIDER_ROOT="${PROVIDER_ROOT:-/root/hmn}"
+CLEANER="${HMN_CLEANUP_CMD:-$PROVIDER_ROOT/hmn-clean-old-files.sh}"
 QUALITY_POOL="$PROVIDER_ROOT/cache/ranked-awg1-quality-latest.tsv"
 LAST_STATE="$DQ_STATE_DIR/last.kv"
 RUNS_DIR="$DQ_STATE_DIR/runs"
@@ -570,8 +571,22 @@ if [ "$RUN_MODE" = manual ]; then
     if run_once manual "$PLAN_ONLY"; then exit 0; else exit $?; fi
 fi
 
+# Use the existing service loop, not a second cron or scheduler. First run
+# is delayed so deployment postcheck can accept the guard before old data is removed.
+next_retention_epoch=$(( $(date +%s) + 3600 ))
 while :; do
     now="$(date +%s)"
+    if [ "$now" -ge "$next_retention_epoch" ]; then
+        retention_rc=0
+        "$CLEANER" --apply || retention_rc=$?
+        retention_now="$(date +%s)"
+        if [ "$retention_rc" -eq 75 ]; then
+            next_retention_epoch=$((retention_now + 300))
+        else
+            next_retention_epoch=$((retention_now + 3600))
+        fi
+        now="$retention_now"
+    fi
     today="$(date -u +%Y%m%d)"
     hh="$(date -u +%H)"; mm="$(date -u +%M)"
     current_min="$(awk -v h="$hh" -v m="$mm" 'BEGIN{print (h+0)*60+(m+0)}')"

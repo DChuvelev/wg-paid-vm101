@@ -65,6 +65,10 @@ if [ -z "$PRIVATE_KEY" ] || [ -z "$ADDRESS" ] || [ -z "$PUBLIC_KEY" ] || [ -z "$
   exit 1
 fi
 
+# This is also a manual entry point; never consume the last recovery reserve.
+free="$(stat -f -c %d /root/hmn 2>/dev/null)" || exit 1
+case "$free" in ''|*[!0-9]*) exit 1;; esac
+[ "$free" -ge 4112 ] || { echo "RESULT=STOP_HMN_INODE_RESERVE free=$free required=4112" >&2; exit 1; }
 TS="$(date +%Y%m%d-%H%M%S)"
 BACKUP="/root/hmn/backups/network-before-vpn_test-$TS"
 

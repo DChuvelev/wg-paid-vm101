@@ -29,7 +29,14 @@ RESULTS="$RUN_DIR/results.tsv"
 RAW_LIST="$RUN_DIR/candidate-paths.raw"
 CANDIDATES="$RUN_DIR/candidates.tsv"
 SEEN_IDS="$RUN_DIR/seen-identities.txt"
-mkdir -p "$RUN_DIR"
+# Leave a reserve for recovery, including when a full refresh is requested.
+require_free_inodes() {
+    free="$(stat -f -c %d "$BASE" 2>/dev/null)" || return 1
+    case "$free" in ''|*[!0-9]*) return 1;; esac
+    [ "$free" -ge "$1" ] || { echo "RESULT=STOP_HMN_INODE_RESERVE free=$free required=$1" >&2; return 1; }
+}
+require_free_inodes 4096 || exit 1
+mkdir -p "$RUN_DIR" || exit 1
 
 case "$RTT_COUNT:$RTT_TIMEOUT:$THROUGHPUT_BYTES:$THROUGHPUT_MAX_TIME:$LOCK_WAIT_SEC" in
     *[!0-9:]*) echo 'ERROR=invalid_quality_test_config' >&2; exit 2 ;;
@@ -148,6 +155,9 @@ while IFS= read -r conf; do
     printf '%s\t%s\n' "${ident:--}" "$conf" >>"$CANDIDATES"
 done <"$RAW_LIST"
 TOTAL="$(wc -l <"$CANDIDATES" | tr -d ' ')"
+case "$TOTAL" in ''|*[!0-9]*) exit 1;; esac
+# Up to 7 diagnostics + one loader backup per candidate. Budget 12.
+require_free_inodes "$((4096 + 12 * TOTAL + 64))" || exit 1
 
 rtt_one() {
     dev="$1"; target="$2"; out="$3"
@@ -183,6 +193,7 @@ TAB="$(printf '\t')"
 N=0; OK=0; FAIL=0; LOCK_BUSY=0; INCOMPLETE=0; ACTIVE_REUSED=0; TEMP_TESTED=0
 while IFS="$TAB" read -r PRE_ID CONF; do
     [ -n "$CONF" ] || continue
+    require_free_inodes 4112 || exit 1
     N=$((N+1)); FILE="$(basename "$CONF")"; ENDPOINT="$(get_conf_endpoint "$CONF")"; ID="$PRE_ID"
     [ "$ID" != '-' ] || ID=""
     [ -n "$ID" ] || ID="$("$IDENTITY_BIN" "$CONF" 2>/dev/null || true)"

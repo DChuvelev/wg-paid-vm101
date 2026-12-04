@@ -89,6 +89,14 @@ if [ -z "${ACTIVE:-}" ]; then
   exit 1
 fi
 
+# Config generations are not garbage-collected here: active/rollback pointers
+# can refer to them. Stop before exhausting the recovery filesystem instead.
+require_free_inodes() {
+  free="$(stat -f -c %d "$BASE" 2>/dev/null)" || return 1
+  case "$free" in ''|*[!0-9]*) return 1;; esac
+  [ "$free" -ge "$1" ] || { echo "RESULT=STOP_HMN_INODE_RESERVE free=$free required=$1" >&2; return 1; }
+}
+require_free_inodes 4096 || exit 1
 TS="$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="$BASE/runs/$TS"
 CONFIG_DIR="$BASE/configs/awg${AWG_PARAM}/$TS"
@@ -196,6 +204,9 @@ tr -d '\n\r' < "$SERVERLIST_FILE" \
 
 TOTAL="$(wc -l < "$CANDIDATES_FILE" | tr -d ' ')"
 
+case "$TOTAL" in ''|*[!0-9]*) exit 1;; esac
+require_free_inodes "$((4096 + 2 * TOTAL + 64))" || exit 1
+
 if [ "$TOTAL" -eq 0 ]; then
   echo "ERROR: WG-кандидаты не найдены."
   exit 1
@@ -216,6 +227,7 @@ OK=0
 FAIL=0
 
 while IFS="$(printf '\t')" read -r SERVER_ID COUNTRY_CODE SERVER_NAME WG_IP WG_PORT; do
+  require_free_inodes 4112 || exit 1
   N=$((N + 1))
   EXPECTED_ENDPOINT="${WG_IP}:${WG_PORT}"
 
