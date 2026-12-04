@@ -3,7 +3,7 @@ set -u
 umask 077
 export PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 
-SCHEMA='router-wgpay-exit-catalog-v1'
+SCHEMA='router-wgpay-exit-catalog-v2'
 ACK_SCHEMA='router-wgpay-exit-catalog-ack-v1'
 STATE_SCHEMA='router-wgpay-exit-catalog-publisher-state-v1'
 SLOTS_FILE="${ROUTER_EXIT_CATALOG_SLOTS_FILE:-/etc/router-egress-slots.d/slots.conf}"
@@ -17,6 +17,8 @@ LOCK_FILE="${ROUTER_EXIT_CATALOG_PUBLISH_LOCK_FILE:-/var/run/router-wgpay-exit-c
 REPUBLISH_SEC="${ROUTER_EXIT_CATALOG_REPUBLISH_SEC:-300}"
 MAX_ACK_BYTES="${ROUTER_EXIT_CATALOG_MAX_ACK_BYTES:-2048}"
 NOW="${ROUTER_EXIT_CATALOG_NOW_EPOCH:-$(date +%s)}"
+VM101_CONF="${ROUTER_EXIT_CATALOG_VM101_CONF:-/etc/router-egress-vm101.conf}"
+RUNTIME_LIB="${ROUTER_EXIT_CATALOG_RUNTIME_LIB:-/usr/local/lib/router-egress-vm101-runtime.sh}"
 MODE="${1:---run-once}"
 
 kv_get() {
@@ -85,6 +87,7 @@ for selector in 1 2 3 4 5; do
     printf '%s\n' "$display" | grep -Eq "^[A-Za-z0-9][A-Za-z0-9 .,'&()/_-]*$" || fail display_name_invalid 65
     case "$display" in *,\ *) ;; *) fail display_name_country_city_invalid 65;; esac
     printf '%s\t%s\n' "$selector" "$display" >> "$RAW"
+    printf '%s\n' "$endpoint" > "$TMP/endpoint.$selector"
 done
 
 awk -F '\t' '
@@ -101,31 +104,104 @@ NR==FNR { count[$2]++; next }
 for selector in 1 2 3 4 5; do grep -q "^selector${selector}=" "$LABELS" || fail selector_label_missing 65; done
 if grep -Eq '[[:space:]][A-Z][0-9]+([[:space:]][0-9]+)?$' "$LABELS"; then fail technical_server_token_leaked 65; fi
 
-FINGERPRINT="$( { printf 'source_generation=%s\n' "$SOURCE_GENERATION"; cat "$LABELS"; } | sha256sum | awk '{print $1}')"
+# Keep the existing publisher lock, periodic gate and ACK mechanism.
+# Including the schema forces the first v2 publication after upgrade.
+FINGERPRINT="$( { printf 'schema=%s\nsource_generation=%s\n' "$SCHEMA" "$SOURCE_GENERATION"; cat "$LABELS"; for n in 1 2 3 4 5; do cat "$TMP/endpoint.$n"; done; } | sha256sum | awk '{print $1}')"
+if [ "$MODE" != --build ]; then
+    mkdir -p "$STATE_DIR" "$(dirname "$LOCK_FILE")" || fail state_dir_create_failed 70
+    chmod 700 "$STATE_DIR" 2>/dev/null || true
+    exec 9>"$LOCK_FILE"
+    flock -n 9 || { echo RESULT=NOOP_EXIT_CATALOG_PUBLISH_LOCKED; exit 75; }
+    LAST_FP="$(kv_get last_fingerprint "$STATE_FILE")"
+    LAST_ACK_EPOCH="$(kv_get last_ack_epoch "$STATE_FILE")"
+    case "$LAST_ACK_EPOCH" in ''|*[!0-9]*) LAST_ACK_EPOCH=0;; esac
+    AGE=$((NOW - LAST_ACK_EPOCH)); [ "$AGE" -ge 0 ] || AGE="$REPUBLISH_SEC"
+    if [ "$MODE" = --run-once ] && [ "$LAST_FP" = "$FINGERPRINT" ] && [ "$AGE" -lt "$REPUBLISH_SEC" ]; then
+        echo RESULT=NOOP_EXIT_CATALOG_CURRENT
+        echo SOURCE_GENERATION="$SOURCE_GENERATION"
+        echo AGE_SEC="$AGE"
+        exit 0
+    fi
+fi
+
+# A missing or failed measurement must not invalidate the label catalog.
+# Parallel bounded probes: no additional timer and no change to health/recovery.
+probe_detail() (
+    n="$1"; iface="$(awk -F '\t' -v s="$n" '$3==s {print $2}' "$SLOTS")"
+    meta="$(cat "$TMP/endpoint.$n")"
+    printf '%s\n' '-,-,0' > "$TMP/detail.$n"
+    [ -r "$VM101_CONF" ] && [ -r "$RUNTIME_LIB" ] || exit 0
+    . "$VM101_CONF"
+    . "$RUNTIME_LIB"
+    before="$(vm101_runtime_endpoint "$iface" 2>/dev/null || true)"
+    [ -n "$before" ] && [ "$before" = "$meta" ] || exit 0
+    printf '%s\n' "$before" | awk -F: '
+        function uint(s) { return s ~ /^(0|[1-9][0-9]*)$/ }
+        NF==2 && uint($2) && length($2)<=5 && $2+0>=1 && $2+0<=65535 {
+          if(split($1,a,".")!=4) exit 1
+          for(i=1;i<=4;i++) if(!uint(a[i]) || length(a[i])>3 || a[i]+0>255) exit 1
+          ok=1
+        } END{exit !ok}' || exit 0
+    printf '%s,-,0\n' "$before" > "$TMP/detail.$n"
+    curl_bin="${CURL_BIN:-/usr/bin/curl}"
+    connect_timeout="${HTTPS_HEALTH_CONNECT_TIMEOUT_SEC:-3}"
+    max_time="${HTTPS_HEALTH_MAX_TIME_SEC:-6}"
+    [ -x "$curl_bin" ] || exit 0
+    case "$connect_timeout:$max_time" in *[!0-9:]*|:*|*:) exit 0;; esac
+    [ "$connect_timeout" -ge 1 ] && [ "$connect_timeout" -le 6 ] && [ "$max_time" -ge 1 ] && [ "$max_time" -le 6 ] || exit 0
+    rc=0
+    out="$("$curl_bin" -4 --http1.1 --interface "$iface" \
+      --connect-timeout "$connect_timeout" --max-time "$max_time" \
+      --silent --show-error --output "$TMP/trace.$n" \
+      --write-out '%{http_code},%{local_ip}' \
+      'https://www.cloudflare.com/cdn-cgi/trace' 2>"$TMP/error.$n" </dev/null)" || rc=$?
+    observed="${ROUTER_EXIT_CATALOG_NOW_EPOCH:-$(date +%s)}"
+    after="$(vm101_runtime_endpoint "$iface" 2>/dev/null || true)"
+    if [ "$before" != "$after" ]; then
+        printf '%s\n' '-,-,0' > "$TMP/detail.$n"
+        exit 0
+    fi
+    [ "$rc" = 0 ] && [ "${out%%,*}" = 200 ] && [ -f "$TMP/trace.$n" ] || exit 0
+    pub="$(awk -F= '$1=="ip" {n++;v=$2} END{if(n==1)print v}' "$TMP/trace.$n")"
+    printf '%s\n' "$pub" | awk -F. 'NF==4 {ok=1;for(i=1;i<=4;i++)if($i !~ /^(0|[1-9][0-9]*)$/ || $i>255 || length($i)>3)ok=0} END{exit !ok}' || exit 0
+    ip -4 addr show dev "$iface" | awk -v want="${out#*,}" '$1=="inet" {split($2,a,"/");if(a[1]==want)ok=1} END{exit !ok}' || exit 0
+    printf '%s,%s,%s\n' "$before" "$pub" "$observed" > "$TMP/detail.$n"
+)
+for n in 1 2 3 4 5; do probe_detail "$n" & done
+wait || true
+# Recheck generation and metadata after all probes; never bind a new IP to old labels.
+[ "$(readlink -f "$GENERATION_ACTIVE_LINK" 2>/dev/null || true)" = "$ACTIVE" ] || fail generation_changed_during_build 75
+for n in 1 2 3 4 5; do
+    iface="$(awk -F '\t' -v s="$n" '$3==s {print $2}' "$SLOTS")"
+    current="$($UCI_BIN -q get "network.${iface}.hmn_endpoint" 2>/dev/null || true)"
+    [ "$current" = "$(cat "$TMP/endpoint.$n")" ] || fail endpoint_changed_during_build 75
+    [ -s "$TMP/detail.$n" ] || printf '%s\n' '-,-,0' > "$TMP/detail.$n"
+    detail="$(cat "$TMP/detail.$n")"
+    ep="${detail%%,*}"
+    if [ "$ep" != - ]; then
+        final_endpoint="$(. "$RUNTIME_LIB"; vm101_runtime_endpoint "$iface" 2>/dev/null || true)"
+        [ "$final_endpoint" = "$ep" ] || printf '%s\n' '-,-,0' > "$TMP/detail.$n"
+    fi
+done
+[ "$(readlink -f "$GENERATION_ACTIVE_LINK" 2>/dev/null || true)" = "$ACTIVE" ] || fail generation_changed_during_build 75
+NOW="${ROUTER_EXIT_CATALOG_NOW_EPOCH:-$(date +%s)}"
+for n in 1 2 3 4 5; do
+    detail="$(cat "$TMP/detail.$n")"
+    observed="${detail##*,}"
+    if [ "$observed" -gt "$NOW" ]; then
+        printf '%s,-,0\n' "${detail%%,*}" > "$TMP/detail.$n"
+    fi
+done
 {
     echo "schema=$SCHEMA"
     echo "source_generation=$SOURCE_GENERATION"
     echo "generated_epoch=$NOW"
     cat "$LABELS"
+    for n in 1 2 3 4 5; do printf 'detail%s=%s\n' "$n" "$(cat "$TMP/detail.$n")"; done
 } > "$BODY"
 CONFIRM="$(sha256sum "$BODY" | awk '{print $1}')"
 cat "$BODY" > "$PAYLOAD"; echo "confirm_sha256=$CONFIRM" >> "$PAYLOAD"
-
 if [ "$MODE" = --build ]; then cat "$PAYLOAD"; exit 0; fi
-mkdir -p "$STATE_DIR" "$(dirname "$LOCK_FILE")" || fail state_dir_create_failed 70
-chmod 700 "$STATE_DIR" 2>/dev/null || true
-exec 9>"$LOCK_FILE"
-flock -n 9 || { echo RESULT=NOOP_EXIT_CATALOG_PUBLISH_LOCKED; exit 75; }
-LAST_FP="$(kv_get last_fingerprint "$STATE_FILE")"
-LAST_ACK_EPOCH="$(kv_get last_ack_epoch "$STATE_FILE")"
-case "$LAST_ACK_EPOCH" in ''|*[!0-9]*) LAST_ACK_EPOCH=0;; esac
-AGE=$((NOW - LAST_ACK_EPOCH)); [ "$AGE" -ge 0 ] || AGE="$REPUBLISH_SEC"
-if [ "$MODE" = --run-once ] && [ "$LAST_FP" = "$FINGERPRINT" ] && [ "$AGE" -lt "$REPUBLISH_SEC" ]; then
-    echo RESULT=NOOP_EXIT_CATALOG_CURRENT
-    echo SOURCE_GENERATION="$SOURCE_GENERATION"
-    echo AGE_SEC="$AGE"
-    exit 0
-fi
 
 set +e
 "$TRANSPORT" < "$PAYLOAD" > "$ACK" 2> "$ERR"
