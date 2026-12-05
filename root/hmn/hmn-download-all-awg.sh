@@ -301,6 +301,17 @@ done < "$CANDIDATES_FILE"
 
 rm -f "$RUN_DIR"/tmp-*.conf 2>/dev/null || true
 
+# Keep provider location provenance with the downloaded configurations. The
+# historical runs are age-pruned; config sets have their own ownership/retention.
+# A telemetry metadata write failure must not invalidate a usable provider pool.
+PROVIDER_CATALOG_TMP="$CONFIG_DIR/.provider-catalog.tsv.$$"
+if cp "$WORKING_FILE" "$PROVIDER_CATALOG_TMP" && chmod 600 "$PROVIDER_CATALOG_TMP" && mv -f "$PROVIDER_CATALOG_TMP" "$CONFIG_DIR/provider-catalog.tsv"; then
+  echo "PROVIDER_CATALOG_SAVED=true"
+else
+  rm -f "$PROVIDER_CATALOG_TMP"
+  echo "WARN: provider location provenance unavailable" >&2
+fi
+
 rm -f "$LATEST_DIR"
 ln -s "$CONFIG_DIR" "$LATEST_DIR"
 
